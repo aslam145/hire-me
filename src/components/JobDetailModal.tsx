@@ -1,28 +1,82 @@
-import { Bookmark, CheckCircle2, ExternalLink, Sparkles, X } from 'lucide-react';
-import type { ApplicationStatus, MatchedJob, SavedJobRecord } from '../types/hireme';
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Bookmark,
+  CheckCircle2,
+  ClipboardCheck,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { downloadCandidateProfilePdf } from '../lib/pdfExport';
+import type {
+  ApplicationStatus,
+  MatchedJob,
+  ResumeRecord,
+  SavedJobRecord,
+} from '../types/hireme';
 
 interface JobDetailModalProps {
   job: MatchedJob | null;
   savedRecord: SavedJobRecord | undefined;
+  resumes: ResumeRecord[];
+  activeResume: ResumeRecord | null;
   onClose: () => void;
   onToggleSave: (job: MatchedJob) => void;
-  onUpdateStatus: (job: MatchedJob, status: ApplicationStatus) => void;
+  onUpdateStatus: (
+    job: MatchedJob,
+    status: ApplicationStatus,
+    extra?: { resumeIdUsed?: number | null; resumeNameUsed?: string | null }
+  ) => void;
   onOpenOptimizer: (job: MatchedJob) => void;
 }
 
 export function JobDetailModal({
   job,
   savedRecord,
+  resumes,
+  activeResume,
   onClose,
   onToggleSave,
   onUpdateStatus,
   onOpenOptimizer,
 }: JobDetailModalProps) {
+  const [showApplyAssistant, setShowApplyAssistant] = useState(false);
+  const [selectedResumeId, setSelectedResumeId] = useState<number>(activeResume?.id || resumes[0]?.id || 0);
+  const [confirmedSubmission, setConfirmedSubmission] = useState(false);
+  const [copiedNote, setCopiedNote] = useState(false);
+
+  useEffect(() => {
+    setShowApplyAssistant(false);
+    setConfirmedSubmission(false);
+    setSelectedResumeId(savedRecord?.resumeIdUsed || activeResume?.id || resumes[0]?.id || 0);
+  }, [job?.id, activeResume?.id, resumes, savedRecord?.resumeIdUsed]);
+
   if (!job) return null;
 
   const comp = job.compatibility;
   const isSaved = Boolean(savedRecord?.isSaved);
   const safeApplyUrl = /^https?:\/\//i.test(job.applyUrl) ? job.applyUrl : '#';
+  const chosenResume = resumes.find((r) => r.id === selectedResumeId) || activeResume || resumes[0] || null;
+
+  const introNote = chosenResume
+    ? `Hello ${job.companyName} Hiring Team,\n\nI am excited to apply for the ${job.title} role. With a background in ${chosenResume.profile.headline || 'software engineering'} and hands-on experience in ${[
+        ...(chosenResume.profile.technicalSkills || []),
+        ...(chosenResume.profile.programmingLanguages || []),
+      ]
+        .slice(0, 6)
+        .join(', ')}, I look forward to contributing to your team.\n\nBest regards,\n${chosenResume.profile.fullName}\n${chosenResume.profile.email}`
+    : '';
+
+  const handleCopyNote = async () => {
+    if (!introNote) return;
+    await navigator.clipboard.writeText(introNote);
+    setCopiedNote(true);
+    setTimeout(() => setCopiedNote(false), 2000);
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
@@ -34,9 +88,15 @@ export function JobDetailModal({
               {job.title}
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              {job.companyName} · {job.location} · {job.workMode} · {job.jobType}
-              {job.salaryText ? ` · ${job.salaryText}` : ''}
+              {job.companyName} · {job.location}
+              {job.distanceKm != null ? ` (${job.distanceKm} km away)` : ''} · {job.workMode} ·{' '}
+              {job.jobType} · {job.sector}
+              {job.salaryText ? ` · ${job.salaryText}` : ''} · {job.sourceDetail || job.source}
+            </p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Posted {new Date(job.publishedAt).toLocaleDateString()}
               {job.applicationDeadline ? ` · Deadline: ${job.applicationDeadline}` : ''}
+              {job.isExpired ? ' · Marked Expired' : ''}
             </p>
           </div>
           <button
@@ -72,10 +132,12 @@ export function JobDetailModal({
                 onChange={(e) => onUpdateStatus(job, e.target.value as ApplicationStatus)}
                 className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg bg-white text-slate-700"
               >
-                <option value="Interested">Status: Interested</option>
                 <option value="Saved">Status: Saved</option>
+                <option value="Interested">Status: Interested</option>
                 <option value="Applied">Status: Applied</option>
+                <option value="Assessment">Status: Assessment</option>
                 <option value="Interview">Status: Interview</option>
+                <option value="Selected">Status: Selected</option>
                 <option value="Rejected">Status: Rejected</option>
               </select>
             </div>
@@ -90,19 +152,162 @@ export function JobDetailModal({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#0f2547] bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                Optimize Resume for This Role
+                Optimize Resume for Role
               </button>
-              <a
-                href={safeApplyUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0f2547] hover:bg-[#173566] rounded-lg transition-colors"
+              <button
+                type="button"
+                onClick={() => setShowApplyAssistant((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0f2547] hover:bg-[#173566] rounded-lg transition-colors cursor-pointer"
               >
-                Apply on Original Posting
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                {showApplyAssistant ? 'Hide Apply Assistant' : 'Apply Now (Assisted)'}
+              </button>
             </div>
           </div>
+
+          {/* Direct Job Application Assistance Drawer */}
+          {showApplyAssistant && (
+            <section className="bg-blue-50/60 border border-blue-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-base font-bold text-[#0f2547]">
+                    Direct Application Assistant
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Select your resume version, review pre-filled contact details, and apply on the official posting.
+                  </p>
+                </div>
+                {chosenResume && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCandidateProfilePdf(chosenResume.profile, chosenResume.templateId)
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0f2547] bg-white border border-slate-300 rounded-lg cursor-pointer self-start"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download Selected Resume PDF
+                  </button>
+                )}
+              </div>
+
+              {resumes.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Choose Resume Version
+                      </label>
+                      <select
+                        value={chosenResume?.id || ''}
+                        onChange={(e) => setSelectedResumeId(Number(e.target.value))}
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                      >
+                        {resumes.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.fileName} (Readiness: {r.analysisScore}%)
+                            {r.isActive ? ' — Active' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {chosenResume && (
+                      <div className="bg-white border border-slate-200 rounded-lg p-3.5 text-xs space-y-1">
+                        <p className="font-semibold text-[#0f2547] flex items-center gap-1.5">
+                          <FileText className="w-3.5 h-3.5 text-blue-700" />
+                          Pre-filled Applicant Summary
+                        </p>
+                        <p className="text-slate-700">
+                          <strong>Name:</strong> {chosenResume.profile.fullName || 'Not set'}
+                        </p>
+                        <p className="text-slate-700">
+                          <strong>Email:</strong> {chosenResume.profile.email || 'Not set'}
+                        </p>
+                        <p className="text-slate-700">
+                          <strong>Phone:</strong> {chosenResume.profile.phone || 'Not set'}
+                        </p>
+                        <p className="text-slate-700">
+                          <strong>Location:</strong> {chosenResume.profile.location || 'Not set'}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-slate-700">
+                        Copyable Application Note
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyNote()}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:text-blue-800 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        {copiedNote ? 'Copied!' : 'Copy Note'}
+                      </button>
+                    </div>
+                    <textarea
+                      readOnly
+                      rows={5}
+                      value={introNote}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-700"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-700">
+                  No saved resume yet. You can still apply directly on the employer site below.
+                </p>
+              )}
+
+              <div className="pt-3 border-t border-blue-200 space-y-3">
+                <p className="text-xs text-slate-600 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  HireMe AI 2.0 opens the official employer application form in a new tab and never submits forms without your explicit confirmation.
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <a
+                    href={safeApplyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0f2547] hover:bg-[#173566] rounded-lg"
+                  >
+                    Step 1: Open Official Application Page
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+
+                  <div className="flex items-center gap-3">
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmedSubmission}
+                        onChange={(e) => setConfirmedSubmission(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-300 text-[#0f2547]"
+                      />
+                      I submitted my application on the employer site
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!confirmedSubmission}
+                      onClick={() => {
+                        onUpdateStatus(job, 'Applied', {
+                          resumeIdUsed: chosenResume?.id ?? null,
+                          resumeNameUsed: chosenResume?.fileName ?? null,
+                        });
+                        setShowApplyAssistant(false);
+                      }}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-40 cursor-pointer"
+                    >
+                      Step 2: Log as Applied
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
 
           {/* Transparent Compatibility Breakdown */}
           {comp && (
@@ -132,6 +337,17 @@ export function JobDetailModal({
                 </div>
               </div>
 
+              {comp.recommendationReasons && comp.recommendationReasons.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 text-xs">
+                  <p className="font-semibold text-[#0f2547] mb-1">Why This Job Matches Your Profile</p>
+                  <ul className="space-y-1 text-slate-700 list-disc pl-4">
+                    {comp.recommendationReasons.map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-200">
                 <div>
                   <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
@@ -145,14 +361,18 @@ export function JobDetailModal({
                     <span>Experience ({comp.experienceCompatibility.status})</span>
                     <span className="font-mono-num">{comp.experienceCompatibility.score}%</span>
                   </div>
-                  <p className="text-xs text-slate-600 mt-1">{comp.experienceCompatibility.explanation}</p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    {comp.experienceCompatibility.explanation}
+                  </p>
                 </div>
                 <div>
                   <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
                     <span>Qualification ({comp.qualificationCompatibility.status})</span>
                     <span className="font-mono-num">{comp.qualificationCompatibility.score}%</span>
                   </div>
-                  <p className="text-xs text-slate-600 mt-1">{comp.qualificationCompatibility.explanation}</p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    {comp.qualificationCompatibility.explanation}
+                  </p>
                 </div>
               </div>
 
@@ -192,6 +412,10 @@ export function JobDetailModal({
                   </ul>
                 </div>
               )}
+
+              <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-200">
+                {comp.eligibilityDisclaimer}
+              </p>
             </section>
           )}
 
@@ -199,10 +423,11 @@ export function JobDetailModal({
           <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
               <h4 className="font-display text-sm font-bold text-[#0f2547] mb-2">
-                Eligibility &amp; Experience
+                Eligibility, Education &amp; Experience
               </h4>
               <p className="text-xs font-semibold text-slate-700 mb-1.5">
-                Experience Required: {job.experienceRequired} ({job.experienceTier})
+                Experience: {job.experienceRequired} ({job.experienceTier}) · Education:{' '}
+                {job.educationRequirement}
               </p>
               <ul className="list-disc pl-5 space-y-1 text-sm text-slate-600">
                 {job.eligibilityCriteria.map((c, i) => (

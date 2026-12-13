@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express from 'express';
+import crypto from 'crypto';
+import express, { type NextFunction, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import multer from 'multer';
@@ -27,15 +28,23 @@ import { extractTextFromResumeBuffer } from './src/server/resumeParser.ts';
 import {
   analyzeResumeWithGemini,
   optimizeResumeForJobWithGemini,
+  parseConversationalJobQueryWithGemini,
 } from './src/server/geminiService.ts';
-import { getLiveJobs } from './src/server/jobFeedService.ts';
+import { getLiveJobs, getSourceDirectory } from './src/server/jobFeedService.ts';
 import { calculateCompatibility } from './src/server/matchingEngine.ts';
+import {
+  LOCATION_CATALOG,
+  haversineDistanceKm,
+  reverseGeocode,
+  searchGeocode,
+} from './src/server/geoService.ts';
 import type {
   ApplicationStatus,
   CandidateProfile,
   MatchedJob,
   NormalizedJob,
   ResumeOptimizationResult,
+  ResumeTemplateId,
   TailoredResumeDraft,
 } from './src/types/hireme.ts';
 
@@ -50,24 +59,87 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 },
 });
 
+// Lightweight in-memory sliding-window rate limiter
+const rateBuckets = new Map<string, number[]>();
+function rateLimit(bucketName: string, maxRequests: number, windowMs = 60_000) {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    const actor = req.dbUser?.id ? `u:${req.dbUser.id}` : req.ip || 'anon';
+    const key = `${bucketName}:${actor}`;
+    const now = Date.now();
+    const recent = (rateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({
+        error: 'Rate limit exceeded. Please wait a few seconds before trying again.',
+      });
+      return;
+    }
+    recent.push(now);
+    rateBuckets.set(key, recent);
+    next();
+  };
+}
+
+function buildDefaultCandidateProfile(seed?: {
+  fullName?: string | null;
+  email?: string | null;
+  location?: string | null;
+  headline?: string | null;
+}): CandidateProfile {
+  return {
+    fullName: seed?.fullName || 'Your Full Name',
+    email: seed?.email || '',
+    phone: '',
+    location: seed?.location || '',
+    headline: seed?.headline || 'Aspiring Software & Technology Professional',
+    summary: '',
+    experienceYears: 0,
+    isFresher: true,
+    education: [],
+    technicalSkills: [],
+    softSkills: [],
+    programmingLanguages: [],
+    toolsAndFrameworks: [],
+    certifications: [],
+    projects: [],
+    experience: [],
+    internships: [],
+    achievements: [],
+    languages: [],
+    customSections: [],
+    careerInterests: [],
+    strengths: [],
+    missingSkills: [],
+    recommendedRoles: [],
+  };
+}
+
 function buildInitialDraft(
   profile: CandidateProfile,
-  optimization: ResumeOptimizationResult
+  optimization: ResumeOptimizationResult,
+  templateId: ResumeTemplateId = 'executive'
 ): TailoredResumeDraft {
   const highlighted = Array.from(
     new Set([
-      ...optimization.skillsToHighlight,
-      ...profile.technicalSkills,
-      ...profile.programmingLanguages,
-      ...profile.toolsAndFrameworks,
+      ...(optimization.skillsToHighlight || []),
+      ...(profile.technicalSkills || []),
+      ...(profile.programmingLanguages || []),
+      ...(profile.toolsAndFrameworks || []),
     ])
-  ).slice(0, 18);
+  ).slice(0, 20);
 
   const projectMap = new Map(
-    optimization.projectComparisons.map((pc) => [pc.projectName.toLowerCase(), pc.suggested])
+    (optimization.projectComparisons || []).map((pc) => [pc.projectName.toLowerCase(), pc.suggested])
+  );
+
+  const expMap = new Map(
+    (optimization.experienceComparisons || []).map((ec) => [
+      `${ec.roleTitle.toLowerCase()}::${ec.company.toLowerCase()}`,
+      ec.suggested,
+    ])
   );
 
   return {
+    templateId,
     fullName: profile.fullName,
     email: profile.email,
     phone: profile.phone,
@@ -75,13 +147,24 @@ function buildInitialDraft(
     headline: profile.headline,
     summary: optimization.summaryComparison.suggested || profile.summary,
     highlightedSkills: highlighted,
-    experience: profile.experience,
-    projects: profile.projects.map((p) => ({
+    technicalSkills: profile.technicalSkills || [],
+    softSkills: profile.softSkills || [],
+    experience: (profile.experience || []).map((exp) => {
+      const revised = expMap.get(`${exp.role.toLowerCase()}::${exp.company.toLowerCase()}`);
+      return revised
+        ? { ...exp, highlights: [revised, ...(exp.highlights || []).slice(1)] }
+        : exp;
+    }),
+    internships: profile.internships || [],
+    projects: (profile.projects || []).map((p) => ({
       ...p,
       description: projectMap.get(p.name.toLowerCase()) || p.description,
     })),
-    education: profile.education,
-    certifications: profile.certifications,
+    education: profile.education || [],
+    certifications: profile.certifications || [],
+    achievements: profile.achievements || [],
+    languages: profile.languages || [],
+    customSections: profile.customSections || [],
   };
 }
 
@@ -140,6 +223,74 @@ app.patch('/api/me/preferences', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// Geo & Regional Location Hierarchy APIs
+app.get('/api/geo/catalog', requireAuth, (_req, res) => {
+  res.json({ catalog: LOCATION_CATALOG });
+});
+
+app.get('/api/geo/search', requireAuth, rateLimit('geo', 40), async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 120);
+    if (!q) {
+      res.json({ suggestions: [] });
+      return;
+    }
+    const suggestions = await searchGeocode(q);
+    res.json({ suggestions });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : 'Unable to geocode location.';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.get('/api/geo/reverse', requireAuth, rateLimit('geo', 40), async (req, res) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+      res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
+      return;
+    }
+    const location = await reverseGeocode(lat, lon);
+    res.json({ location });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : 'Unable to reverse-geocode coordinates.';
+    res.status(500).json({ error: message });
+  }
+});
+
+// Conversational AI Job Search Assistant
+app.post(
+  '/api/assistant/search',
+  requireAuth,
+  rateLimit('assistant', 20),
+  async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as {
+        query?: unknown;
+        history?: Array<{ role: string; text: string }>;
+        currentFilters?: Record<string, unknown>;
+      };
+      const query = typeof body.query === 'string' ? body.query.trim().slice(0, 500) : '';
+      if (!query) {
+        res.status(400).json({ error: 'Please enter a job search question or instruction.' });
+        return;
+      }
+      const parsed = await parseConversationalJobQueryWithGemini(
+        query,
+        Array.isArray(body.history) ? body.history : [],
+        body.currentFilters
+      );
+      res.json(parsed);
+    } catch (error: unknown) {
+      console.error('Assistant search error:', error);
+      const message = error instanceof Error ? error.message : 'Unable to process AI search query.';
+      res.status(500).json({ error: message });
+    }
+  }
+);
+
+// Resume Builder, Upload, and Editor APIs
 app.get('/api/resumes', requireAuth, async (req: AuthRequest, res) => {
   try {
     const list = await listUserResumes(req.dbUser!.id);
@@ -150,66 +301,125 @@ app.get('/api/resumes', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/resumes/upload', requireAuth, upload.single('resume'), async (req: AuthRequest, res) => {
+app.post('/api/resumes/blank', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const file = req.file;
-    if (!file) {
-      res.status(400).json({ error: 'Please select a PDF, DOCX, or TXT resume file to upload.' });
-      return;
-    }
-
-    const parsed = await extractTextFromResumeBuffer(file.buffer, file.originalname, file.mimetype);
-    const analysis = await analyzeResumeWithGemini(parsed.rawText);
-
-    const saved = await createResumeAndActivate({
-      userId: req.dbUser!.id,
-      fileName: file.originalname,
-      fileType: parsed.fileType,
-      fileSize: file.size,
-      rawText: parsed.rawText,
-      analysisScore: analysis.analysisScore,
-      profile: analysis.profile,
-    });
-
-    res.status(201).json({ resume: saved });
-  } catch (error: unknown) {
-    console.error('Resume upload error:', error);
-    const message = error instanceof Error ? error.message : 'Failed to parse and analyze resume.';
-    res.status(400).json({ error: message });
-  }
-});
-
-app.post('/api/resumes/text', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const body = req.body as { rawText?: unknown; fileName?: unknown };
-    const rawText = typeof body.rawText === 'string' ? body.rawText.trim() : '';
-    if (rawText.length < 60) {
-      res.status(400).json({ error: 'Please provide at least 60 characters of resume text.' });
-      return;
-    }
+    const dbUser = req.dbUser!;
+    const body = req.body as {
+      title?: unknown;
+      templateId?: unknown;
+      profile?: Partial<CandidateProfile>;
+    };
     const fileName =
-      typeof body.fileName === 'string' && body.fileName.trim()
-        ? body.fileName.trim().slice(0, 120)
-        : 'Pasted Resume.txt';
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : `Custom Resume ${new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
+    const validTemplates: ResumeTemplateId[] = ['executive', 'modern', 'ats_classic'];
+    const templateId: ResumeTemplateId = validTemplates.includes(body.templateId as ResumeTemplateId)
+      ? (body.templateId as ResumeTemplateId)
+      : 'executive';
 
-    const analysis = await analyzeResumeWithGemini(rawText);
+    const baseProfile = buildDefaultCandidateProfile({
+      fullName: dbUser.displayName,
+      email: dbUser.email,
+      location: dbUser.location,
+      headline: dbUser.headline,
+    });
+    const mergedProfile: CandidateProfile = {
+      ...baseProfile,
+      ...(body.profile || {}),
+    };
+
     const saved = await createResumeAndActivate({
-      userId: req.dbUser!.id,
+      userId: dbUser.id,
       fileName,
-      fileType: 'txt',
-      fileSize: Buffer.byteLength(rawText, 'utf8'),
-      rawText,
-      analysisScore: analysis.analysisScore,
-      profile: analysis.profile,
+      fileType: 'builder',
+      fileSize: 0,
+      rawText: JSON.stringify(mergedProfile),
+      analysisScore: 35,
+      templateId,
+      profile: mergedProfile,
     });
 
     res.status(201).json({ resume: saved });
   } catch (error: unknown) {
-    console.error('Resume text analysis error:', error);
-    const message = error instanceof Error ? error.message : 'Failed to analyze resume text.';
+    const message = error instanceof Error ? error.message : 'Failed to create blank resume.';
     res.status(500).json({ error: message });
   }
 });
+
+app.post(
+  '/api/resumes/upload',
+  requireAuth,
+  rateLimit('resume-ai', 10),
+  upload.single('resume'),
+  async (req: AuthRequest, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please select a PDF, DOCX, or TXT resume file to upload.' });
+        return;
+      }
+
+      const parsed = await extractTextFromResumeBuffer(file.buffer, file.originalname, file.mimetype);
+      const analysis = await analyzeResumeWithGemini(parsed.rawText);
+
+      const saved = await createResumeAndActivate({
+        userId: req.dbUser!.id,
+        fileName: file.originalname,
+        fileType: parsed.fileType,
+        fileSize: file.size,
+        rawText: parsed.rawText,
+        analysisScore: analysis.analysisScore,
+        templateId: 'executive',
+        profile: analysis.profile,
+      });
+
+      res.status(201).json({ resume: saved });
+    } catch (error: unknown) {
+      console.error('Resume upload error:', error);
+      const message = error instanceof Error ? error.message : 'Failed to parse and analyze resume.';
+      res.status(400).json({ error: message });
+    }
+  }
+);
+
+app.post(
+  '/api/resumes/text',
+  requireAuth,
+  rateLimit('resume-ai', 10),
+  async (req: AuthRequest, res) => {
+    try {
+      const body = req.body as { rawText?: unknown; fileName?: unknown };
+      const rawText = typeof body.rawText === 'string' ? body.rawText.trim() : '';
+      if (rawText.length < 60) {
+        res.status(400).json({ error: 'Please provide at least 60 characters of resume text.' });
+        return;
+      }
+      const fileName =
+        typeof body.fileName === 'string' && body.fileName.trim()
+          ? body.fileName.trim().slice(0, 120)
+          : 'Pasted Resume.txt';
+
+      const analysis = await analyzeResumeWithGemini(rawText);
+      const saved = await createResumeAndActivate({
+        userId: req.dbUser!.id,
+        fileName,
+        fileType: 'txt',
+        fileSize: Buffer.byteLength(rawText, 'utf8'),
+        rawText,
+        analysisScore: analysis.analysisScore,
+        templateId: 'executive',
+        profile: analysis.profile,
+      });
+
+      res.status(201).json({ resume: saved });
+    } catch (error: unknown) {
+      console.error('Resume text analysis error:', error);
+      const message = error instanceof Error ? error.message : 'Failed to analyze resume text.';
+      res.status(500).json({ error: message });
+    }
+  }
+);
 
 app.put('/api/resumes/:id/activate', requireAuth, async (req: AuthRequest, res) => {
   try {
@@ -237,12 +447,27 @@ app.patch('/api/resumes/:id/profile', requireAuth, async (req: AuthRequest, res)
       res.status(400).json({ error: 'Invalid resume ID.' });
       return;
     }
-    const body = req.body as { profile?: CandidateProfile };
+    const body = req.body as {
+      profile?: CandidateProfile;
+      templateId?: ResumeTemplateId;
+      fileName?: string;
+    };
     if (!body.profile || typeof body.profile !== 'object') {
       res.status(400).json({ error: 'Missing candidate profile payload.' });
       return;
     }
-    const updated = await updateResumeProfileForUser(req.dbUser!.id, resumeId, body.profile);
+    const validTemplates: ResumeTemplateId[] = ['executive', 'modern', 'ats_classic'];
+    const safeTemplate =
+      body.templateId && validTemplates.includes(body.templateId) ? body.templateId : undefined;
+    const safeFileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim().slice(0, 120)
+        : undefined;
+
+    const updated = await updateResumeProfileForUser(req.dbUser!.id, resumeId, body.profile, {
+      templateId: safeTemplate,
+      fileName: safeFileName,
+    });
     if (!updated) {
       res.status(404).json({ error: 'Resume not found.' });
       return;
@@ -273,6 +498,7 @@ app.delete('/api/resumes/:id', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// Advanced & Region-Specific Job Discovery Feed
 app.get('/api/jobs', requireAuth, async (req: AuthRequest, res) => {
   try {
     const dbUser = req.dbUser!;
@@ -282,64 +508,151 @@ app.get('/api/jobs', requireAuth, async (req: AuthRequest, res) => {
       getActiveResumeForUser(dbUser.id),
     ]);
 
-    const profile = activeResume?.profile || null;
-    const matchedJobs: MatchedJob[] = liveJobs.map((job) => ({
-      ...job,
-      compatibility: profile
-        ? calculateCompatibility(profile, job, {
-            workModePreference: dbUser.workModePreference,
-            location: dbUser.location,
-            expectedSalaryMin: dbUser.expectedSalaryMin,
-          })
-        : null,
-    }));
-
     const q = String(req.query.q || '').trim().toLowerCase();
-    const location = String(req.query.location || '').trim().toLowerCase();
+    const country = String(req.query.country || '').trim().toLowerCase();
+    const state = String(req.query.state || '').trim().toLowerCase();
+    const city = String(req.query.city || '').trim().toLowerCase();
+    const locality = String(req.query.locality || '').trim().toLowerCase();
+    const locationText = String(req.query.location || '').trim().toLowerCase();
+
+    const userLat = req.query.lat ? Number(req.query.lat) : null;
+    const userLon = req.query.lon ? Number(req.query.lon) : null;
+    const radiusKm = req.query.radiusKm ? Number(req.query.radiusKm) : 0;
+    const hasOriginCoords =
+      userLat !== null && userLon !== null && Number.isFinite(userLat) && Number.isFinite(userLon);
+
     const company = String(req.query.company || '').trim().toLowerCase();
+    const source = String(req.query.source || 'All');
+    const sector = String(req.query.sector || 'All');
     const workMode = String(req.query.workMode || 'All');
-    const jobType = String(req.query.jobType || 'All');
+    const employmentType = String(req.query.employmentType || req.query.jobType || 'All');
     const experienceLevel = String(req.query.experienceLevel || 'All');
     const fresherOnly = req.query.fresherOnly === '1';
+    const internshipOnly = req.query.internshipOnly === '1';
     const requiredSkill = String(req.query.requiredSkill || '').trim().toLowerCase();
+    const education = String(req.query.education || 'All').trim().toLowerCase();
     const minSalary = req.query.minSalary ? Number(req.query.minSalary) : 0;
+    const maxSalary = req.query.maxSalary ? Number(req.query.maxSalary) : 0;
+    const datePosted = String(req.query.datePosted || 'all');
+    const hideExpired = req.query.hideExpired !== '0';
+
+    const profile = activeResume?.profile || null;
     const sortBy = String(req.query.sort || (profile ? 'best_match' : 'newest'));
+    const page = Math.max(1, Number(req.query.page || 1));
+    const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize || 25)));
+
+    const matchedJobs: MatchedJob[] = liveJobs.map((job) => {
+      const distanceKm =
+        hasOriginCoords && job.latitude !== null && job.longitude !== null
+          ? haversineDistanceKm(userLat!, userLon!, job.latitude, job.longitude)
+          : null;
+
+      return {
+        ...job,
+        distanceKm,
+        compatibility: profile
+          ? calculateCompatibility(profile, job, {
+              workModePreference: dbUser.workModePreference,
+              location: dbUser.location,
+              expectedSalaryMin: dbUser.expectedSalaryMin,
+            })
+          : null,
+      };
+    });
+
+    const nowMs = Date.now();
+    const dateCutoffs: Record<string, number> = {
+      '24h': 24 * 60 * 60 * 1000,
+      '7d': 7 * 24 * 60 * 60 * 1000,
+      '30d': 30 * 24 * 60 * 60 * 1000,
+    };
 
     const filtered = matchedJobs.filter((job) => {
+      if (hideExpired && job.isExpired) return false;
+
       if (q) {
-        const hay = `${job.title} ${job.companyName} ${job.category} ${job.requiredSkills.join(' ')} ${job.description.slice(0, 600)}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const hay = `${job.title} ${job.companyName} ${job.category} ${job.requiredSkills.join(' ')} ${job.description.slice(0, 700)}`.toLowerCase();
+        const terms = q.split(/\s+/).filter(Boolean);
+        if (!terms.every((t) => hay.includes(t))) return false;
       }
-      if (location && !job.location.toLowerCase().includes(location)) {
+
+      if (source !== 'All' && job.source !== source) return false;
+      if (sector !== 'All' && job.sector !== sector) return false;
+
+      if (hasOriginCoords && radiusKm > 0) {
+        if (job.distanceKm === null || job.distanceKm === undefined || job.distanceKm > radiusKm) {
+          return false;
+        }
+      } else {
+        if (country && country !== 'all') {
+          const matchesCountry =
+            job.country.toLowerCase() === country ||
+            job.location.toLowerCase().includes(country) ||
+            (country === 'india' && /\bindia|hyderabad|bengaluru|bangalore|mumbai|pune|delhi|chennai|noida|gurugram\b/i.test(job.location));
+          if (!matchesCountry) return false;
+        }
+        if (state && state !== 'all') {
+          if (!job.state.toLowerCase().includes(state) && !job.location.toLowerCase().includes(state)) {
+            return false;
+          }
+        }
+        if (city && city !== 'all') {
+          if (!job.city.toLowerCase().includes(city) && !job.location.toLowerCase().includes(city)) {
+            return false;
+          }
+        }
+        if (locality && locality !== 'all') {
+          if (
+            !job.locality.toLowerCase().includes(locality) &&
+            !job.location.toLowerCase().includes(locality) &&
+            !job.description.slice(0, 500).toLowerCase().includes(locality)
+          ) {
+            return false;
+          }
+        }
+        if (locationText) {
+          const locHay = `${job.location} ${job.country} ${job.state} ${job.city} ${job.locality}`.toLowerCase();
+          if (!locHay.includes(locationText)) return false;
+        }
+      }
+
+      if (company && !job.companyName.toLowerCase().includes(company)) return false;
+      if (workMode !== 'All' && job.workMode !== workMode) return false;
+      if (employmentType !== 'All' && job.jobType !== employmentType) return false;
+      if (experienceLevel !== 'All' && job.experienceTier !== experienceLevel) return false;
+      if (fresherOnly && !job.isFresherFriendly) return false;
+      if (internshipOnly && job.jobType !== 'Internship' && !/\bintern\b/i.test(job.title)) {
         return false;
       }
-      if (company && !job.companyName.toLowerCase().includes(company)) {
-        return false;
-      }
-      if (workMode !== 'All' && job.workMode !== workMode) {
-        return false;
-      }
-      if (jobType !== 'All' && job.jobType !== jobType) {
-        return false;
-      }
-      if (experienceLevel !== 'All' && job.experienceTier !== experienceLevel) {
-        return false;
-      }
-      if (fresherOnly && !job.isFresherFriendly) {
-        return false;
-      }
+
       if (requiredSkill) {
-        const hasSkill = job.requiredSkills.some((s) => s.toLowerCase().includes(requiredSkill));
-        if (!hasSkill && !job.description.toLowerCase().includes(requiredSkill)) return false;
+        const skillTerms = requiredSkill
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const hay = `${job.requiredSkills.join(' ')} ${job.description}`.toLowerCase();
+        if (!skillTerms.every((term) => hay.includes(term))) return false;
       }
-      if (minSalary > 0 && (!job.salaryMax || job.salaryMax < minSalary)) {
-        return false;
+
+      if (education !== 'all' && education !== '') {
+        if (!job.educationRequirement.toLowerCase().includes(education)) return false;
       }
+
+      if (minSalary > 0 && (!job.salaryMax || job.salaryMax < minSalary)) return false;
+      if (maxSalary > 0 && job.salaryMin && job.salaryMin > maxSalary) return false;
+
+      if (datePosted !== 'all' && dateCutoffs[datePosted]) {
+        const pubTime = new Date(job.publishedAt).getTime();
+        if (!Number.isNaN(pubTime) && nowMs - pubTime > dateCutoffs[datePosted]) {
+          return false;
+        }
+      }
+
       return true;
     });
 
     filtered.sort((a, b) => {
-      if (sortBy === 'best_match' && a.compatibility && b.compatibility) {
+      if ((sortBy === 'best_match' || sortBy === 'relevance') && a.compatibility && b.compatibility) {
         if (b.compatibility.overallScore !== a.compatibility.overallScore) {
           return b.compatibility.overallScore - a.compatibility.overallScore;
         }
@@ -347,8 +660,17 @@ app.get('/api/jobs', requireAuth, async (req: AuthRequest, res) => {
       if (sortBy === 'salary') {
         return (b.salaryMax || b.salaryMin || 0) - (a.salaryMax || a.salaryMin || 0);
       }
+      if (sortBy === 'distance' && a.distanceKm != null && b.distanceKm != null) {
+        return a.distanceKm - b.distanceKm;
+      }
       return new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime();
     });
+
+    const totalMatching = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalMatching / pageSize));
+    const clampedPage = Math.min(page, totalPages);
+    const offset = (clampedPage - 1) * pageSize;
+    const paginatedJobs = filtered.slice(offset, offset + pageSize);
 
     const distribution = {
       excellent: matchedJobs.filter((j) => (j.compatibility?.overallScore ?? 0) >= 95).length,
@@ -374,9 +696,23 @@ app.get('/api/jobs', requireAuth, async (req: AuthRequest, res) => {
       .slice(0, 8)
       .map(([skill, demandCount]) => ({ skill, demandCount }));
 
+    const availableSources = Array.from(new Set(matchedJobs.map((j) => j.source))).sort();
+    const sourceDirectory = getSourceDirectory({
+      q: String(req.query.q || ''),
+      location: String(req.query.city || req.query.country || req.query.location || ''),
+      fresherOnly,
+      internshipOnly,
+    });
+
     res.json({
-      jobs: filtered,
+      jobs: paginatedJobs,
+      totalMatching,
       totalAvailable: matchedJobs.length,
+      page: clampedPage,
+      pageSize,
+      totalPages,
+      availableSources,
+      sourceDirectory,
       distribution,
       skillGaps,
       hasActiveResume: Boolean(activeResume),
@@ -388,6 +724,7 @@ app.get('/api/jobs', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// Saved Jobs & 7-Stage Application Tracker APIs
 app.get('/api/saved-jobs', requireAuth, async (req: AuthRequest, res) => {
   try {
     const items = await listUserSavedJobs(req.dbUser!.id);
@@ -425,12 +762,23 @@ app.post('/api/saved-jobs', requireAuth, async (req: AuthRequest, res) => {
       status?: ApplicationStatus;
       matchScore?: number | null;
       notes?: string | null;
+      resumeIdUsed?: number | null;
+      resumeNameUsed?: string | null;
+      followUpDate?: string | null;
     };
     if (!body.job?.id) {
       res.status(400).json({ error: 'Job payload is required.' });
       return;
     }
-    const allowedStatuses: ApplicationStatus[] = ['Saved', 'Interested', 'Applied', 'Interview', 'Rejected'];
+    const allowedStatuses: ApplicationStatus[] = [
+      'Saved',
+      'Interested',
+      'Applied',
+      'Assessment',
+      'Interview',
+      'Selected',
+      'Rejected',
+    ];
     const safeStatus = body.status && allowedStatuses.includes(body.status) ? body.status : undefined;
 
     const record = await upsertSavedOrViewedJob({
@@ -440,6 +788,19 @@ app.post('/api/saved-jobs', requireAuth, async (req: AuthRequest, res) => {
       status: safeStatus,
       matchScore: typeof body.matchScore === 'number' ? body.matchScore : undefined,
       notes: typeof body.notes === 'string' ? body.notes.slice(0, 2000) : body.notes === null ? null : undefined,
+      resumeIdUsed: typeof body.resumeIdUsed === 'number' ? body.resumeIdUsed : body.resumeIdUsed === null ? null : undefined,
+      resumeNameUsed:
+        typeof body.resumeNameUsed === 'string'
+          ? body.resumeNameUsed.slice(0, 140)
+          : body.resumeNameUsed === null
+            ? null
+            : undefined,
+      followUpDate:
+        typeof body.followUpDate === 'string'
+          ? body.followUpDate.slice(0, 30)
+          : body.followUpDate === null
+            ? null
+            : undefined,
     });
     res.json({ item: record });
   } catch (error: unknown) {
@@ -458,6 +819,7 @@ app.delete('/api/saved-jobs/:externalJobId', requireAuth, async (req: AuthReques
   }
 });
 
+// Job Alerts APIs
 app.get('/api/alerts', requireAuth, async (req: AuthRequest, res) => {
   try {
     const dbUser = req.dbUser!;
@@ -470,12 +832,28 @@ app.get('/api/alerts', requireAuth, async (req: AuthRequest, res) => {
     const enriched = alerts.map((alert) => {
       const q = alert.roleQuery.toLowerCase();
       const loc = (alert.location || '').toLowerCase();
+      const alertSkills = Array.isArray(alert.skills) ? alert.skills.map((s) => s.toLowerCase()) : [];
       let matchingCount = 0;
+
       for (const job of jobs) {
+        if (job.isExpired) continue;
         const hay = `${job.title} ${job.category} ${job.requiredSkills.join(' ')}`.toLowerCase();
         if (q && !hay.includes(q)) continue;
-        if (loc && !job.location.toLowerCase().includes(loc)) continue;
+        if (loc && !`${job.location} ${job.country} ${job.city}`.toLowerCase().includes(loc)) continue;
         if (alert.workMode && alert.workMode !== 'Any' && job.workMode !== alert.workMode) continue;
+        if (alert.experienceLevel && alert.experienceLevel !== 'All' && job.experienceTier !== alert.experienceLevel) {
+          continue;
+        }
+        if (alert.employmentType && alert.employmentType !== 'All' && job.jobType !== alert.employmentType) {
+          continue;
+        }
+        if (alert.salaryMin && alert.salaryMin > 0 && (!job.salaryMax || job.salaryMax < alert.salaryMin)) {
+          continue;
+        }
+        if (alertSkills.length > 0) {
+          const jobSkillsHay = `${job.requiredSkills.join(' ')} ${job.description.slice(0, 600)}`.toLowerCase();
+          if (!alertSkills.some((sk) => jobSkillsHay.includes(sk))) continue;
+        }
         if (activeResume) {
           const score = calculateCompatibility(activeResume.profile, job).overallScore;
           if (score < (alert.minMatchScore || 0)) continue;
@@ -504,12 +882,39 @@ app.post('/api/alerts', requireAuth, async (req: AuthRequest, res) => {
       typeof body.title === 'string' && body.title.trim()
         ? body.title.trim().slice(0, 120)
         : `${roleQuery} Alerts`;
+
+    const notificationMethod = ['in_app_digest', 'in_app_only', 'muted'].includes(
+      String(body.notificationMethod)
+    )
+      ? String(body.notificationMethod)
+      : 'in_app_digest';
+
+    const skills = Array.isArray(body.skills)
+      ? body.skills.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 12)
+      : typeof body.skills === 'string'
+        ? body.skills
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 12)
+        : [];
+
     const alert = await createUserJobAlert({
       userId: req.dbUser!.id,
       title,
       roleQuery,
       location: typeof body.location === 'string' ? body.location.trim().slice(0, 100) : '',
       workMode: typeof body.workMode === 'string' ? body.workMode.trim().slice(0, 30) : 'Any',
+      experienceLevel:
+        typeof body.experienceLevel === 'string' ? body.experienceLevel.trim().slice(0, 30) : 'All',
+      skills,
+      salaryMin:
+        typeof body.salaryMin === 'number' && Number.isFinite(body.salaryMin) && body.salaryMin > 0
+          ? Math.round(body.salaryMin)
+          : null,
+      employmentType:
+        typeof body.employmentType === 'string' ? body.employmentType.trim().slice(0, 30) : 'All',
+      notificationMethod,
       minMatchScore:
         typeof body.minMatchScore === 'number'
           ? Math.max(0, Math.min(100, Math.round(body.minMatchScore)))
@@ -525,12 +930,25 @@ app.post('/api/alerts', requireAuth, async (req: AuthRequest, res) => {
 app.patch('/api/alerts/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
     const alertId = Number(req.params.id);
-    const body = req.body as { isActive?: boolean };
-    if (!Number.isInteger(alertId) || typeof body.isActive !== 'boolean') {
-      res.status(400).json({ error: 'Invalid alert update payload.' });
+    const body = req.body as { isActive?: unknown; notificationMethod?: unknown };
+    if (!Number.isInteger(alertId)) {
+      res.status(400).json({ error: 'Invalid alert ID.' });
       return;
     }
-    const updated = await toggleUserJobAlert(req.dbUser!.id, alertId, body.isActive);
+    const updates: { isActive?: boolean; notificationMethod?: string } = {};
+    if (typeof body.isActive === 'boolean') updates.isActive = body.isActive;
+    if (
+      typeof body.notificationMethod === 'string' &&
+      ['in_app_digest', 'in_app_only', 'muted'].includes(body.notificationMethod)
+    ) {
+      updates.notificationMethod = body.notificationMethod;
+    }
+    if (Object.keys(updates).length === 0) {
+      res.status(400).json({ error: 'No valid alert fields to update.' });
+      return;
+    }
+
+    const updated = await toggleUserJobAlert(req.dbUser!.id, alertId, updates);
     if (!updated) {
       res.status(404).json({ error: 'Alert not found.' });
       return;
@@ -557,6 +975,7 @@ app.delete('/api/alerts/:id', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// AI Resume Optimizer (supports Live Job OR Custom Job Description + Resume selection)
 app.get('/api/optimizations', requireAuth, async (req: AuthRequest, res) => {
   try {
     const items = await listUserOptimizations(req.dbUser!.id);
@@ -567,52 +986,124 @@ app.get('/api/optimizations', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/optimizer/analyze', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const dbUser = req.dbUser!;
-    const body = req.body as { job?: NormalizedJob; forceRegenerate?: boolean };
-    if (!body.job?.id) {
-      res.status(400).json({ error: 'Target job is required.' });
-      return;
-    }
-    const activeResume = await getActiveResumeForUser(dbUser.id);
-    if (!activeResume) {
-      res.status(400).json({ error: 'Please upload and analyze a resume before running the AI Resume Optimizer.' });
-      return;
-    }
+app.post(
+  '/api/optimizer/analyze',
+  requireAuth,
+  rateLimit('optimizer', 15),
+  async (req: AuthRequest, res) => {
+    try {
+      const dbUser = req.dbUser!;
+      const body = req.body as {
+        resumeId?: unknown;
+        job?: NormalizedJob;
+        customJobTitle?: unknown;
+        customCompanyName?: unknown;
+        customJobDescription?: unknown;
+        forceRegenerate?: boolean;
+      };
 
-    if (!body.forceRegenerate) {
-      const existing = await getOptimizationForJob(dbUser.id, activeResume.id, body.job.id);
-      if (existing) {
-        res.json({ optimization: existing });
+      const allResumes = await listUserResumes(dbUser.id);
+      const selectedResume =
+        typeof body.resumeId === 'number'
+          ? allResumes.find((r) => r.id === body.resumeId) || allResumes.find((r) => r.isActive) || allResumes[0]
+          : allResumes.find((r) => r.isActive) || allResumes[0];
+
+      if (!selectedResume) {
+        res.status(400).json({
+          error: 'Please build or upload a resume before running the AI Resume Optimizer.',
+        });
         return;
       }
+
+      let targetJob: Pick<
+        NormalizedJob,
+        | 'id'
+        | 'title'
+        | 'companyName'
+        | 'location'
+        | 'workMode'
+        | 'jobType'
+        | 'requiredSkills'
+        | 'eligibilityCriteria'
+        | 'experienceRequired'
+        | 'description'
+      >;
+
+      if (body.job?.id) {
+        targetJob = body.job;
+      } else if (typeof body.customJobDescription === 'string' && body.customJobDescription.trim().length >= 40) {
+        const jd = body.customJobDescription.trim();
+        const title =
+          typeof body.customJobTitle === 'string' && body.customJobTitle.trim()
+            ? body.customJobTitle.trim().slice(0, 120)
+            : 'Target Position';
+        const company =
+          typeof body.customCompanyName === 'string' && body.customCompanyName.trim()
+            ? body.customCompanyName.trim().slice(0, 120)
+            : 'Custom Target Company';
+        const digest = crypto.createHash('sha1').update(`${title}|${company}|${jd.slice(0, 500)}`).digest('hex').slice(0, 12);
+
+        targetJob = {
+          id: `custom-${digest}`,
+          title,
+          companyName: company,
+          location: 'Custom JD',
+          workMode: 'Hybrid',
+          jobType: 'Full-time',
+          requiredSkills: [],
+          eligibilityCriteria: [],
+          experienceRequired: 'Per Job Description',
+          description: jd,
+        };
+      } else {
+        res.status(400).json({
+          error: 'Please select a live job or paste at least 40 characters of a target job description.',
+        });
+        return;
+      }
+
+      if (!body.forceRegenerate) {
+        const existing = await getOptimizationForJob(dbUser.id, selectedResume.id, targetJob.id);
+        if (existing) {
+          res.json({ optimization: existing });
+          return;
+        }
+      }
+
+      const rawCorpus =
+        selectedResume.rawText && selectedResume.rawText.length > 40
+          ? selectedResume.rawText
+          : JSON.stringify(selectedResume.profile);
+
+      const result = await optimizeResumeForJobWithGemini(
+        selectedResume.profile,
+        rawCorpus,
+        targetJob
+      );
+      const initialDraft = buildInitialDraft(
+        selectedResume.profile,
+        result,
+        (selectedResume.templateId as ResumeTemplateId) || 'executive'
+      );
+
+      const saved = await saveOptimizationForJob({
+        userId: dbUser.id,
+        resumeId: selectedResume.id,
+        externalJobId: targetJob.id,
+        jobTitle: targetJob.title,
+        companyName: targetJob.companyName,
+        optimizationData: result,
+        tailoredResumeDraft: initialDraft,
+      });
+
+      res.json({ optimization: saved });
+    } catch (error: unknown) {
+      console.error('Optimizer error:', error);
+      const message = error instanceof Error ? error.message : 'Failed to optimize resume for this job.';
+      res.status(500).json({ error: message });
     }
-
-    const result = await optimizeResumeForJobWithGemini(
-      activeResume.profile,
-      activeResume.rawText,
-      body.job
-    );
-    const initialDraft = buildInitialDraft(activeResume.profile, result);
-
-    const saved = await saveOptimizationForJob({
-      userId: dbUser.id,
-      resumeId: activeResume.id,
-      externalJobId: body.job.id,
-      jobTitle: body.job.title,
-      companyName: body.job.companyName,
-      optimizationData: result,
-      tailoredResumeDraft: initialDraft,
-    });
-
-    res.json({ optimization: saved });
-  } catch (error: unknown) {
-    console.error('Optimizer error:', error);
-    const message = error instanceof Error ? error.message : 'Failed to optimize resume for this job.';
-    res.status(500).json({ error: message });
   }
-});
+);
 
 app.put('/api/optimizer/save', requireAuth, async (req: AuthRequest, res) => {
   try {
@@ -666,7 +1157,7 @@ async function startServer() {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`HireMe server listening on http://0.0.0.0:${port}`);
+    console.log(`HireMe AI 2.0 server listening on http://0.0.0.0:${port}`);
   });
 }
 

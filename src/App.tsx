@@ -17,7 +17,12 @@ import { apiRequest } from './lib/api';
 import { AuthGate } from './components/AuthGate';
 import { DashboardView } from './components/DashboardView';
 import { ResumeStudioView } from './components/ResumeStudioView';
-import { JobExplorerView, type JobFiltersState } from './components/JobExplorerView';
+import {
+  INITIAL_JOB_FILTERS,
+  JobExplorerView,
+  type JobFiltersState,
+  type SourceDirectoryItem,
+} from './components/JobExplorerView';
 import { JobDetailModal } from './components/JobDetailModal';
 import { ResumeOptimizerView } from './components/ResumeOptimizerView';
 import { TrackerAlertsView } from './components/TrackerAlertsView';
@@ -44,6 +49,39 @@ interface OptimizationArchiveItem {
   tailoredResumeDraft: TailoredResumeDraft | null;
 }
 
+function buildJobsQueryString(f: JobFiltersState, forceRefresh: boolean): string {
+  const params = new URLSearchParams();
+  if (forceRefresh) params.set('refresh', '1');
+  if (f.q.trim()) params.set('q', f.q.trim());
+  if (f.country) params.set('country', f.country);
+  if (f.state) params.set('state', f.state);
+  if (f.city) params.set('city', f.city);
+  if (f.locality) params.set('locality', f.locality);
+  if (f.lat !== null && f.lon !== null) {
+    params.set('lat', String(f.lat));
+    params.set('lon', String(f.lon));
+    if (f.radiusKm > 0) params.set('radiusKm', String(f.radiusKm));
+  }
+  if (f.source !== 'All') params.set('source', f.source);
+  if (f.sector !== 'All') params.set('sector', f.sector);
+  if (f.experienceLevel !== 'All') params.set('experienceLevel', f.experienceLevel);
+  if (f.fresherOnly) params.set('fresherOnly', '1');
+  if (f.internshipOnly) params.set('internshipOnly', '1');
+  if (f.employmentType !== 'All') params.set('employmentType', f.employmentType);
+  if (f.workMode !== 'All') params.set('workMode', f.workMode);
+  if (f.minSalary > 0) params.set('minSalary', String(f.minSalary));
+  if (f.maxSalary > 0) params.set('maxSalary', String(f.maxSalary));
+  if (f.requiredSkill.trim()) params.set('requiredSkill', f.requiredSkill.trim());
+  if (f.education !== 'All') params.set('education', f.education);
+  if (f.company.trim()) params.set('company', f.company.trim());
+  if (f.datePosted !== 'all') params.set('datePosted', f.datePosted);
+  params.set('hideExpired', f.hideExpired ? '1' : '0');
+  params.set('sort', f.sort);
+  params.set('page', String(f.page));
+  params.set('pageSize', String(f.pageSize));
+  return params.toString();
+}
+
 export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -55,7 +93,14 @@ export default function App() {
   const [resumes, setResumes] = useState<ResumeRecord[]>([]);
   const [activeResume, setActiveResume] = useState<ResumeRecord | null>(null);
 
+  const [filters, setFilters] = useState<JobFiltersState>(INITIAL_JOB_FILTERS);
   const [jobs, setJobs] = useState<MatchedJob[]>([]);
+  const [totalMatching, setTotalMatching] = useState(0);
+  const [totalAvailable, setTotalAvailable] = useState(0);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [availableSources, setAvailableSources] = useState<string[]>([]);
+  const [sourceDirectory, setSourceDirectory] = useState<SourceDirectoryItem[]>([]);
   const [distribution, setDistribution] = useState({
     excellent: 0,
     strong: 0,
@@ -72,19 +117,6 @@ export default function App() {
 
   const [detailJob, setDetailJob] = useState<MatchedJob | null>(null);
   const [optimizerJob, setOptimizerJob] = useState<MatchedJob | null>(null);
-
-  const [filters, setFilters] = useState<JobFiltersState>({
-    q: '',
-    location: '',
-    company: '',
-    requiredSkill: '',
-    workMode: 'All',
-    jobType: 'All',
-    experienceLevel: 'All',
-    fresherOnly: false,
-    minSalary: 0,
-    sort: 'best_match',
-  });
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -104,16 +136,30 @@ export default function App() {
     setResumes(resumesRes.resumes);
   }, []);
 
-  const loadJobs = useCallback(async (forceRefresh = false) => {
+  const loadJobs = useCallback(async (activeFilters: JobFiltersState, forceRefresh = false) => {
     setLoadingJobs(true);
     setJobsError(null);
     try {
+      const qs = buildJobsQueryString(activeFilters, forceRefresh);
       const res = await apiRequest<{
         jobs: MatchedJob[];
+        totalMatching: number;
+        totalAvailable: number;
+        page: number;
+        totalPages: number;
+        availableSources: string[];
+        sourceDirectory: SourceDirectoryItem[];
         distribution: { excellent: number; strong: number; moderate: number; gap: number };
         skillGaps: Array<{ skill: string; demandCount: number }>;
-      }>(`/api/jobs${forceRefresh ? '?refresh=1' : ''}`);
+      }>(`/api/jobs?${qs}`);
+
       setJobs(res.jobs);
+      setTotalMatching(res.totalMatching);
+      setTotalAvailable(res.totalAvailable);
+      setCurrentPage(res.page);
+      setTotalPages(res.totalPages);
+      setAvailableSources(res.availableSources || []);
+      setSourceDirectory(res.sourceDirectory || []);
       setDistribution(res.distribution);
       setSkillGaps(res.skillGaps);
     } catch (err: unknown) {
@@ -144,7 +190,12 @@ export default function App() {
     if (!firebaseUser) return;
     const bootstrap = async () => {
       await loadAccountAndResumes();
-      await Promise.all([loadJobs(false), loadSavedJobs(), loadAlerts(), loadOptimizations()]);
+      await Promise.all([
+        loadJobs(INITIAL_JOB_FILTERS, false),
+        loadSavedJobs(),
+        loadAlerts(),
+        loadOptimizations(),
+      ]);
     };
     void bootstrap();
   }, [firebaseUser, loadAccountAndResumes, loadJobs, loadSavedJobs, loadAlerts, loadOptimizations]);
@@ -156,6 +207,20 @@ export default function App() {
     }
     return map;
   }, [savedJobs]);
+
+  const handleApplyFilters = (nextFilters: JobFiltersState) => {
+    setFilters(nextFilters);
+    void loadJobs(nextFilters, false);
+  };
+
+  const handleResetFilters = () => {
+    const resetState: JobFiltersState = {
+      ...INITIAL_JOB_FILTERS,
+      sort: activeResume ? 'best_match' : 'newest',
+    };
+    setFilters(resetState);
+    void loadJobs(resetState, false);
+  };
 
   const handleOpenJobDetail = (job: MatchedJob) => {
     const existingWithScore = jobs.find((j) => j.id === job.id) || job;
@@ -184,7 +249,11 @@ export default function App() {
     await loadSavedJobs();
   };
 
-  const handleUpdateStatus = async (job: MatchedJob, status: ApplicationStatus) => {
+  const handleUpdateStatus = async (
+    job: MatchedJob,
+    status: ApplicationStatus,
+    extra?: { resumeIdUsed?: number | null; resumeNameUsed?: string | null }
+  ) => {
     await apiRequest('/api/saved-jobs', {
       method: 'POST',
       body: JSON.stringify({
@@ -192,6 +261,7 @@ export default function App() {
         status,
         isSaved: savedJobsMap.get(job.id)?.isSaved ?? true,
         matchScore: job.compatibility?.overallScore ?? null,
+        ...(extra || {}),
       }),
     });
     await loadSavedJobs();
@@ -201,6 +271,23 @@ export default function App() {
     const matched = jobs.find((j) => j.id === job.id) || job;
     setOptimizerJob(matched);
     setActiveTab('optimizer');
+  };
+
+  const handleApplyAlertFilter = (alert: JobAlertRecord) => {
+    const nextFilters: JobFiltersState = {
+      ...INITIAL_JOB_FILTERS,
+      q: alert.roleQuery,
+      city: alert.location || '',
+      workMode: alert.workMode === 'Any' ? 'All' : alert.workMode,
+      experienceLevel: alert.experienceLevel || 'All',
+      employmentType: alert.employmentType || 'All',
+      requiredSkill: (alert.skills || []).join(', '),
+      minSalary: alert.salaryMin || 0,
+      sort: activeResume ? 'best_match' : 'newest',
+    };
+    setFilters(nextFilters);
+    setActiveTab('jobs');
+    void loadJobs(nextFilters, false);
   };
 
   const handleSignOut = async () => {
@@ -216,7 +303,7 @@ export default function App() {
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#f4f6f9] flex items-center justify-center">
-        <div className="text-sm font-medium text-slate-600">Loading HireMe...</div>
+        <div className="text-sm font-medium text-slate-600">Loading HireMe AI 2.0...</div>
       </div>
     );
   }
@@ -227,7 +314,7 @@ export default function App() {
 
   const navItems: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'resume', label: 'Resume Analyzer', icon: FileText },
+    { id: 'resume', label: 'Resume Studio', icon: FileText },
     { id: 'jobs', label: 'Job Explorer', icon: Briefcase },
     { id: 'optimizer', label: 'AI Resume Optimizer', icon: Sparkles },
     { id: 'tracker', label: 'Tracker & Alerts', icon: Bookmark },
@@ -236,11 +323,11 @@ export default function App() {
 
   const pageTitles: Record<NavTab, string> = {
     dashboard: 'Career Dashboard',
-    resume: 'AI Resume Analyzer & Profile',
-    jobs: 'Matched Live Jobs',
+    resume: 'Resume Builder & AI Analyzer',
+    jobs: 'Advanced & Regional Job Explorer',
     optimizer: 'AI Resume Optimizer',
-    tracker: 'Saved Jobs, Tracker & Alerts',
-    settings: 'Profile & Tailored History',
+    tracker: '7-Stage Tracker & Job Alerts',
+    settings: 'Profile & Tailored Resume History',
   };
 
   const avatarSrc =
@@ -254,7 +341,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 bg-[#0f2547] text-white min-h-screen sticky top-0">
         <div className="h-16 px-6 flex items-center border-b border-white/10">
           <span className="font-display text-xl font-bold tracking-tight whitespace-nowrap">
-            HireMe
+            HireMe AI 2.0
           </span>
         </div>
 
@@ -310,7 +397,7 @@ export default function App() {
           />
           <aside className="relative w-64 bg-[#0f2547] text-white flex flex-col z-10">
             <div className="h-16 px-5 flex items-center justify-between border-b border-white/10">
-              <span className="font-display text-xl font-bold">HireMe</span>
+              <span className="font-display text-xl font-bold">HireMe AI 2.0</span>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
@@ -381,7 +468,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0f2547] hover:bg-[#173566] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>{activeResume ? 'Update Resume' : 'Upload Resume'}</span>
+              <span>{activeResume ? 'Resume Studio' : 'Build / Upload Resume'}</span>
             </button>
 
             <button
@@ -407,7 +494,9 @@ export default function App() {
             <DashboardView
               activeResume={activeResume}
               jobs={jobs}
+              totalAvailable={totalAvailable}
               savedJobs={savedJobs}
+              alerts={alerts}
               distribution={distribution}
               skillGaps={skillGaps}
               loadingJobs={loadingJobs}
@@ -415,9 +504,12 @@ export default function App() {
               onSelectJobForDetail={handleOpenJobDetail}
               onSelectJobForOptimizer={handleOpenOptimizer}
               onFilterByRole={(role) => {
-                setFilters((prev) => ({ ...prev, q: role }));
+                const next = { ...INITIAL_JOB_FILTERS, q: role };
+                setFilters(next);
                 setActiveTab('jobs');
+                void loadJobs(next, false);
               }}
+              onApplyAlertFilter={handleApplyAlertFilter}
             />
           )}
 
@@ -427,7 +519,7 @@ export default function App() {
               activeResume={activeResume}
               onResumesChanged={async () => {
                 await loadAccountAndResumes();
-                await loadJobs(false);
+                await loadJobs(filters, false);
               }}
             />
           )}
@@ -435,13 +527,20 @@ export default function App() {
           {activeTab === 'jobs' && (
             <JobExplorerView
               jobs={jobs}
+              totalMatching={totalMatching}
+              totalAvailable={totalAvailable}
+              page={currentPage}
+              totalPages={totalPages}
+              availableSources={availableSources}
+              sourceDirectory={sourceDirectory}
               loading={loadingJobs}
               error={jobsError}
               hasActiveResume={Boolean(activeResume)}
               savedJobsMap={savedJobsMap}
               filters={filters}
-              onChangeFilters={setFilters}
-              onRefreshFeeds={() => void loadJobs(true)}
+              onApplyFilters={handleApplyFilters}
+              onResetFilters={handleResetFilters}
+              onRefreshFeeds={() => void loadJobs(filters, true)}
               onOpenJobDetail={handleOpenJobDetail}
               onToggleSave={(j) => void handleToggleSave(j)}
               onUpdateStatus={(j, s) => void handleUpdateStatus(j, s)}
@@ -451,6 +550,7 @@ export default function App() {
 
           {activeTab === 'optimizer' && (
             <ResumeOptimizerView
+              resumes={resumes}
               activeResume={activeResume}
               jobs={jobs}
               selectedJob={optimizerJob}
@@ -463,18 +563,11 @@ export default function App() {
             <TrackerAlertsView
               savedJobs={savedJobs}
               alerts={alerts}
+              resumes={resumes}
               onRefreshSaved={loadSavedJobs}
               onRefreshAlerts={loadAlerts}
               onOpenOptimizer={handleOpenOptimizer}
-              onApplyAlertFilter={(alert) => {
-                setFilters((prev) => ({
-                  ...prev,
-                  q: alert.roleQuery,
-                  location: alert.location || '',
-                  workMode: alert.workMode === 'Any' ? 'All' : alert.workMode,
-                }));
-                setActiveTab('jobs');
-              }}
+              onApplyAlertFilter={handleApplyAlertFilter}
             />
           )}
 
@@ -484,7 +577,7 @@ export default function App() {
               optimizations={optimizations}
               onProfileUpdated={async () => {
                 await loadAccountAndResumes();
-                await loadJobs(false);
+                await loadJobs(filters, false);
                 await loadOptimizations();
               }}
             />
@@ -495,9 +588,11 @@ export default function App() {
       <JobDetailModal
         job={detailJob}
         savedRecord={detailJob ? savedJobsMap.get(detailJob.id) : undefined}
+        resumes={resumes}
+        activeResume={activeResume}
         onClose={() => setDetailJob(null)}
         onToggleSave={(j) => void handleToggleSave(j)}
-        onUpdateStatus={(j, s) => void handleUpdateStatus(j, s)}
+        onUpdateStatus={(j, s, extra) => void handleUpdateStatus(j, s, extra)}
         onOpenOptimizer={handleOpenOptimizer}
       />
     </div>

@@ -6,6 +6,7 @@ import type {
   CandidateProfile,
   NormalizedJob,
   ResumeOptimizationResult,
+  ResumeTemplateId,
   TailoredResumeDraft,
 } from '../types/hireme.ts';
 
@@ -53,6 +54,7 @@ export async function createResumeAndActivate(params: {
   fileSize: number;
   rawText: string;
   analysisScore: number;
+  templateId?: ResumeTemplateId;
   profile: CandidateProfile;
 }) {
   try {
@@ -70,6 +72,7 @@ export async function createResumeAndActivate(params: {
         fileSize: params.fileSize,
         rawText: params.rawText,
         analysisScore: params.analysisScore,
+        templateId: params.templateId || 'executive',
         profile: params.profile,
         isActive: true,
       })
@@ -107,16 +110,40 @@ export async function activateUserResume(userId: number, resumeId: number) {
   }
 }
 
+export function computeProfileCompletenessScore(profile: CandidateProfile): number {
+  let score = 10;
+  if (profile.fullName?.trim() && profile.email?.trim()) score += 10;
+  if (profile.summary && profile.summary.trim().length > 40) score += 15;
+  if ((profile.education || []).length > 0) score += 15;
+  if (
+    (profile.technicalSkills || []).length +
+      (profile.programmingLanguages || []).length +
+      (profile.toolsAndFrameworks || []).length >=
+    4
+  ) {
+    score += 20;
+  }
+  if ((profile.experience || []).length + (profile.internships || []).length > 0) score += 15;
+  if ((profile.projects || []).length > 0) score += 10;
+  if ((profile.certifications || []).length + (profile.achievements || []).length > 0) score += 5;
+  return Math.min(100, score);
+}
+
 export async function updateResumeProfileForUser(
   userId: number,
   resumeId: number,
-  profile: CandidateProfile
+  profile: CandidateProfile,
+  options?: { templateId?: ResumeTemplateId; fileName?: string }
 ) {
   try {
+    const completeness = computeProfileCompletenessScore(profile);
     const updated = await db
       .update(resumes)
       .set({
         profile,
+        analysisScore: completeness,
+        ...(options?.templateId ? { templateId: options.templateId } : {}),
+        ...(options?.fileName ? { fileName: options.fileName } : {}),
         updatedAt: new Date(),
       })
       .where(and(eq(resumes.id, resumeId), eq(resumes.userId, userId)))
@@ -177,6 +204,9 @@ export async function upsertSavedOrViewedJob(params: {
   status?: ApplicationStatus;
   matchScore?: number | null;
   notes?: string | null;
+  resumeIdUsed?: number | null;
+  resumeNameUsed?: string | null;
+  followUpDate?: string | null;
 }) {
   try {
     const existing = await db
@@ -197,6 +227,12 @@ export async function upsertSavedOrViewedJob(params: {
           status: nextStatus,
           matchScore: params.matchScore !== undefined ? params.matchScore : current.matchScore,
           notes: params.notes !== undefined ? params.notes : current.notes,
+          resumeIdUsed:
+            params.resumeIdUsed !== undefined ? params.resumeIdUsed : current.resumeIdUsed,
+          resumeNameUsed:
+            params.resumeNameUsed !== undefined ? params.resumeNameUsed : current.resumeNameUsed,
+          followUpDate:
+            params.followUpDate !== undefined ? params.followUpDate : current.followUpDate,
           appliedAt: nextStatus === 'Applied' && !current.appliedAt ? now : current.appliedAt,
           viewedAt: now,
           updatedAt: now,
@@ -218,6 +254,9 @@ export async function upsertSavedOrViewedJob(params: {
         status: initialStatus,
         matchScore: params.matchScore ?? null,
         notes: params.notes ?? null,
+        resumeIdUsed: params.resumeIdUsed ?? null,
+        resumeNameUsed: params.resumeNameUsed ?? null,
+        followUpDate: params.followUpDate ?? null,
         appliedAt: initialStatus === 'Applied' ? now : null,
         viewedAt: now,
       })
@@ -262,6 +301,11 @@ export async function createUserJobAlert(params: {
   roleQuery: string;
   location: string;
   workMode: string;
+  experienceLevel?: string;
+  skills?: string[];
+  salaryMin?: number | null;
+  employmentType?: string;
+  notificationMethod?: string;
   minMatchScore: number;
 }) {
   try {
@@ -273,6 +317,11 @@ export async function createUserJobAlert(params: {
         roleQuery: params.roleQuery,
         location: params.location,
         workMode: params.workMode,
+        experienceLevel: params.experienceLevel || 'All',
+        skills: params.skills || [],
+        salaryMin: params.salaryMin ?? null,
+        employmentType: params.employmentType || 'All',
+        notificationMethod: params.notificationMethod || 'in_app_digest',
         minMatchScore: params.minMatchScore,
         isActive: true,
       })
@@ -284,11 +333,15 @@ export async function createUserJobAlert(params: {
   }
 }
 
-export async function toggleUserJobAlert(userId: number, alertId: number, isActive: boolean) {
+export async function toggleUserJobAlert(
+  userId: number,
+  alertId: number,
+  updates: { isActive?: boolean; notificationMethod?: string }
+) {
   try {
     const updated = await db
       .update(jobAlerts)
-      .set({ isActive })
+      .set(updates)
       .where(and(eq(jobAlerts.id, alertId), eq(jobAlerts.userId, userId)))
       .returning();
     return updated[0] || null;

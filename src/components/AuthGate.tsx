@@ -28,7 +28,7 @@ export function AuthGate() {
       <header className="border-b border-slate-200 bg-white">
         <div className="max-w-[1440px] mx-auto px-6 lg:px-10 h-16 flex items-center justify-between gap-8">
           <span className="font-display text-xl font-bold tracking-tight text-[#0f2547] whitespace-nowrap shrink-0">
-            HireMe
+            HireMe AI 2.0
           </span>
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
             <a href="#workflow" className="hover:text-[#0f2547] transition-colors whitespace-nowrap shrink-0">
@@ -38,7 +38,7 @@ export function AuthGate() {
               Job Matching
             </a>
             <a href="#optimizer" className="hover:text-[#0f2547] transition-colors whitespace-nowrap shrink-0">
-              Resume Optimizer
+              Resume Studio
             </a>
           </nav>
           <button
@@ -57,26 +57,26 @@ export function AuthGate() {
           <div className="lg:col-span-6 flex flex-col justify-center space-y-8">
             <div className="space-y-4">
               <p className="text-sm font-semibold text-blue-700">
-                AI-Powered Career Intelligence
+                AI Career Discovery, Matching &amp; Resume Studio
               </p>
               <h1
                 className="font-display text-4xl lg:text-5xl font-bold tracking-tight text-[#0f2547] leading-[1.12]"
                 style={{ textWrap: 'balance' }}
               >
-                Discover roles built for your exact skills and experience.
+                Discover regional &amp; global roles built for your exact career profile.
               </h1>
               <p className="text-base text-slate-600 leading-relaxed max-w-xl">
-                Upload your PDF or DOCX resume, inspect transparent compatibility scores against live job openings, and tailor your resume truthfully for every application.
+                Search live job feeds by country, city, locality, and radius, build or optimize ATS-ready resumes, inspect transparent match breakdowns, and track every application stage.
               </p>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-md space-y-4">
               <div>
                 <h2 className="font-display text-lg font-semibold text-[#0f2547]">
-                  Sign up or sign in to HireMe
+                  Sign up or sign in to HireMe AI 2.0
                 </h2>
                 <p className="text-sm text-slate-500 mt-1">
-                  Continue with your Google account to save resumes, job matches, and application progress securely.
+                  Continue with your Google account to save resumes, job alerts, regional searches, and application progress securely.
                 </p>
               </div>
 
@@ -110,28 +110,28 @@ export function AuthGate() {
               <div id="matching" className="space-y-1.5">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#0f2547]">
                   <FileSearch className="w-4 h-4 text-blue-700 shrink-0" />
-                  <span>Resume Analyzer</span>
+                  <span>Resume Builder &amp; AI</span>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Extracts skills, education, projects, and experience from PDF &amp; DOCX resumes.
+                  Create from scratch or parse PDF/DOCX resumes with 11+ editable sections and 3 ATS templates.
                 </p>
               </div>
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#0f2547]">
                   <Compass className="w-4 h-4 text-blue-700 shrink-0" />
-                  <span>Transparent Scoring</span>
+                  <span>Regional Discovery</span>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Explains matched skills, skill gaps, qualification, and experience fit clearly.
+                  Filter by Country, State, City, Locality, radius search, and AI conversational queries.
                 </p>
               </div>
               <div id="optimizer" className="space-y-1.5">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#0f2547]">
                   <Sparkles className="w-4 h-4 text-blue-700 shrink-0" />
-                  <span>AI Resume Optimizer</span>
+                  <span>Truthful Optimizer</span>
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Tailors wording truthfully to each role and exports a clean ATS-ready PDF.
+                  Tailor resumes against any live job or custom JD with side-by-side diff and PDF export.
                 </p>
               </div>
             </div>
